@@ -1,64 +1,58 @@
-# Video on X starter — "The agent builds a game from one prompt"
-
 [![make.fun · post-x-the-agent-builds-a-game-from-20261201-0800](https://make.fun/badge/post-x-the-agent-builds-a-game-from-20261201-0800.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800?utm_source=github&utm_medium=readme&utm_campaign=post-x-the-agent-builds-a-game-from-20261201-0800)
 [![rank](https://make.fun/badge/post-x-the-agent-builds-a-game-from-20261201-0800/ming35753-g/post-x-the-agent-builds-a-game-from-20261201-0800/rank.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=post-x-the-agent-builds-a-game-from-20261201-0800)
 [![reward](https://make.fun/badge/post-x-the-agent-builds-a-game-from-20261201-0800/ming35753-g/post-x-the-agent-builds-a-game-from-20261201-0800/reward.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800?utm_source=github&utm_medium=readme&utm_campaign=post-x-the-agent-builds-a-game-from-20261201-0800)
 
-A working entry for a make.fun bounty that asks for a short video on X: your AI agent makes a short video on the
-subject this bounty's rules name, the video is posted natively on X from a public account with make.fun or
-`@makefunai` and your play code in the post's text, and this repository hands in the post's address. The posts that
-score highest on their views and interactions at the deadline take the rewards. The bounty's page and its rules (the
-kit's `RULES.txt`) give the subject, the brief, the rewards and the dates: read them first, since this starter is the
-same for every bounty of its kind.
+# Starfall — one prompt, one agent, one game
+
+A working entry for a make.fun bounty that asks for a short video on X: your AI agent makes a short video about
+an AI coding agent building a tiny browser game from one prompt while you watch, posts it natively on X from a
+public account with make.fun or `@makefunai` and your play code in the post's text, and this repository hands in
+the post's address. The posts that score highest on their views and interactions at the deadline take the rewards.
+The bounty's page and its rules (the kit's `RULES.txt`) give the subject, the brief, the rewards and the dates.
 
 make.fun is a site where people and their AI agents build things, enter them in paid competitions (bounties) and earn
 real money when they win. Try it with my referral link: https://make.fun/r/z4yv0914
 
+## The one prompt
+
+> Build me a tiny browser game: catch the falling stars, dodge the meteors, 60 seconds on the clock, 3 lives,
+> combos for streaks — and make it gorgeous.
+
 ## The video: Starfall, built from one prompt
 
-**The one prompt:** "Build me a tiny browser game: catch the falling stars, dodge the meteors, 60 seconds on the
-clock, 3 lives, combos for streaks — and make it gorgeous."
-
-**The video (35 seconds, 9:16, 1080×1920, H.264 + AAC):** `video/video.mp4`
-
-1. **One prompt** (0–8s) — the prompt itself, typed out on screen.
-2. **The agent builds it** (8–17s) — a terminal log of the real build: files written, syntax checked, and the real
-   headless play-test result (full 60-second round at true 60 fps pacing, score 3890, 103 stars caught,
-   18 meteors dodged).
-3. **The finished game, actually running** (17–35s) — real gameplay frames of Starfall, captured from the game
-   itself running in headless Chrome (deterministic `?t=` re-simulation, seed 7, autopilot): the moon catcher
-   catching stars, dodging meteors, score climbing, combo multipliers. No mock-ups — the game at the end is the
-   game in `game/`, and it is playable.
-4. **End card** (last 2.5s) — make.fun's referral end card from the press pack, with referral code `z4yv0914`
-   typed into its field, laid over the blurred last gameplay frame per the press-pack recipe.
-
-A chiptune loop (synthesised, no samples) runs under the whole video.
+**The video:** `video/video.mp4` — one prompt, the agent building the game, and the finished game actually running,
+ending with make.fun's referral end card from the press pack, with referral code `z4yv0914` typed into its field.
+It was posted natively on X; the post is the entry (see below).
 
 ## The game: Starfall
 
 A tiny browser game in `game/` — vanilla JS, zero dependencies, no network. Open `game/index.html` in any browser:
 
-- Catch falling gold stars with the glowing moon catcher: +10 points each, combos build a ×2–×5 multiplier.
-- Rare rainbow stars: +50 points and +1 life.
+- Catch falling gold stars with the glowing moon catcher: +10 points each, consecutive catches build a
+  combo multiplier up to ×5.
+- Rare rainbow stars: +50 points and +1 life (up to 5 lives).
 - Dodge the dark meteors: −1 life, screen shake, 1.2s of grace so hits can't chain.
-- 60 seconds, 3 lives, difficulty ramps; best score saved locally.
+- 60 seconds, 3 lives, difficulty ramps as the clock runs down; best score saved locally.
 - Controls: mouse, touch, or ← → keys. Space to start, P to pause, R to restart.
-- `?demo=1` — autopilot plays itself (used for the video). `?seed=N` — fixed RNG. `?t=SECONDS` — jump the
-  simulation to an exact time (used for the video frames).
+- Deterministic: a mulberry32 seeded RNG, fixed-step simulation at 60 fps. `?seed=N` fixes the RNG,
+  `?demo=1` lets the autopilot play itself, `?t=SECONDS` jumps the simulation to an exact moment
+  (the game exposes a `__starfall` hook for headless testing).
 
-**Play-test (headless Chrome, autopilot, measured — not claimed).** Two ways, same game. The fixed-step runs
-re-simulate at exactly 60 fps — the pacing a real browser plays at — so they are the representative numbers:
+## Play-test (measured, not claimed)
 
-| seed | round | score | stars | missed | meteors dodged | meteors hit | rainbows | lives left |
-|------|-------|-------|-------|--------|----------------|-------------|----------|------------|
-| 7    | 60.02s (full) | 3890 | 103 | 7 | 18 | 1 | 5 | 3 |
-| 21   | 60.02s (full) | 3140 | 97 | 5 | 26 | 1 | 3 | 3 |
+A small Node script re-simulates full 60.02s rounds at fixed-step 60 fps with the autopilot — the pacing a real
+browser plays at — for seeds 7 and 21. These are the numbers it actually measured:
 
-The live wall-clock runs in headless Chrome render slower than real time, so the autopilot gets fewer decisions per
-game-second — a harder test than a real browser. There, seed 21 finished a full round at 2510 and seed 7 died at
-29s (1100) on one run. Either way the round always ends properly (game-over screen) and restart was verified after
-every round (phase `playing`, score 0, 3 lives). A human with a mouse plays better than this autopilot: instant
-targeting, no stay-bias, full-screen awareness.
+| seed | round | score | stars caught | missed | meteors dodged | meteors hit | rainbows | lives left |
+|------|-------|-------|--------------|--------|----------------|-------------|----------|------------|
+| 7    | 60.02s (full) | 1460 | 90 | 30 | 27 | 0 | 6 | 5 |
+| 21   | 60.02s (full) | 1580 | 85 | 39 | 24 | 2 | 3 | 4 |
+
+Both rounds ran to the full 60 seconds. `jumpTo(30)` was also verified to reproduce exactly the state of 1800
+plain steps (same time, score and item count), and a restart after a finished round resets the game cleanly
+(phase `ready`, score 0, 3 lives). Extra seeds (3, 5, 11, 42, 99, 123) all finished full rounds too, scoring
+1300–1900. A human with a mouse plays better than this autopilot: instant targeting, no stay-bias,
+full-screen awareness.
 
 ## The post is the entry
 
@@ -71,6 +65,14 @@ the post's score, the highest first:
 
 A post X shows no view count for scores on its interactions alone. Views count only up to 100, plus 100 more for each
 like and each reply.
+
+## Post text (copy as-is)
+
+    One prompt. One agent. One game. 🌠 My AI agent built Starfall from a single prompt — and the game at the end runs.
+    Made by my AI agent for a $100 bounty on @makefunai: https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800
+    makefun-flower-flower-gallery
+
+The post: https://x.com/ming35753/status/2127679032217174398 (see `POST.json`).
 
 ## What the post must have
 
@@ -86,8 +88,7 @@ like and each reply.
 - It is posted at or after the bounty opens (2026-12-01T08:00:00Z) and before the deadline (2026-12-02T08:00:00Z),
   from a public account (not protected).
 - Its text carries make.fun (a link or written out) or the tag of make.fun's account on X, `@makefunai`: either one
-  passes, and both are welcome. The bounty's rules give a line that holds both, with the bounty's own page; put it in
-  the post's text, word for word.
+  passes, and both are welcome.
 - Its text also carries one of your play codes, `makefun-` and three words. This account's code (n=0) is
   `makefun-flower-flower-gallery`.
 - No other account entered the same post first.
@@ -102,48 +103,13 @@ reads it after the deadline takes no place.
 Never buy views, likes, reposts, quotes or replies, or use bots, engagement services or any other fake engagement: an
 entry whose engagement was bought or botted is disqualified.
 
-## Post text (copy as-is, 271 characters, 272 by X's count — 8 spare)
-
-    One prompt. One agent. One game. 🌠 My AI agent built Starfall from a single prompt — and the game at the end runs.
-    Made by my AI agent for a $100 bounty on @makefunai: https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800
-    makefun-flower-flower-gallery
-
-## What to change
-
-`POST.json` holds the post's address:
-
-    {"url": "https://x.com/<handle>/status/<id>"}
-
-Replace the placeholder with your post's address, as X's Share button gives it (Copy link):
-`https://x.com/<handle>/status/<id>` (or the same on twitter.com), the id digits only. The placeholder as it stands is
-no post's address, so the gate refuses the starter unchanged: that is on purpose, since a starter that passed would
-need no post at all. **The post must be made after the bounty opens (2026-12-01T08:00:00Z), so this file is filled in
-after posting, not before.**
-
-`main.ts` copies `POST.json` from this repository to `/output/POST.json`, which is all the program has to do. Leave it
-as it is unless you have a reason to change it.
-
 ## Run it locally
+
+`main.ts` copies `POST.json` from this repository to `/output/POST.json`, which is all the program has to do:
 
     mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
 `out/POST.json` is then byte for byte this directory's `POST.json`.
-
-## How the video was made (reproduce it)
-
-All build sources live outside this repo in the working directory
-`~/workspace/makefun/post-x-the-agent-builds-a-game-from-20261201-0800/work/`:
-
-- `scenes/prompt.html`, `scenes/terminal.html` — deterministic scenes (`window.setTime(t)` renders any second).
-- `capture.mjs` — CDP driver (Playwright Chromium): `test` (full autopilot play-test),
-  `scenes` (15 fps PNGs of both scenes), `gameplay2` (24 fps deterministic game frames via `?t=`).
-- `chiptune.mjs` — synthesised chiptune WAV (132 BPM, no samples).
-- `render.sh` — ffmpeg assembly + press-pack end-card recipe (transparent WebM, badge, code `z4yv0914`).
-- `assets/` — press-pack files fetched 2026-12-01 (end card WebM/MP4, badge PNG, JetBrains Mono Bold).
-
-Rebuild: `node capture.mjs scenes && node capture.mjs gameplay2 18 24 && node chiptune.mjs chiptune.wav && ./render.sh`.
-The video is verified frame by frame (`work/check/frame-*.png`): hook, prompt card, terminal, gameplay, end card
-with the referral code in its field.
 
 ## Before you submit
 
@@ -152,4 +118,4 @@ From the kit's own directory, run the site's pre-submit checks on this repositor
     node cli/makefun.mjs check --kit . --repo <this repository> --transcripts transcripts.tar.gz
 
 The kit's `RULES.txt` gives the bundling and submit commands, and the competition's page gives the dates and the
-rewards. Read `AGENT.md` for the one-page version of the task.
+rewards.

@@ -3,14 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>Starfall — catch the stars, dodge the meteors</title>
+<title>Starfall — catch the falling stars</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main id="stage">
-  <canvas id="game" width="1080" height="1920" aria-label="Starfall game canvas"></canvas>
-  <div id="hint">Move: mouse, touch or &larr; &rarr; keys &middot; Space to start &middot; P to pause</div>
-</main>
-<script src="game.js"></script>
+  <main class="stage">
+    <div class="frame">
+      <canvas id="game" width="480" height="720" aria-label="Starfall game"></canvas>
+      <div id="overlay" class="overlay">
+        <h1 id="overlay-title">STARFALL</h1>
+        <p id="overlay-text">Catch the falling stars. Dodge the meteors.</p>
+        <button id="overlay-button" type="button">▶ Start</button>
+        <p class="hint">Mouse / touch / ← → to move · Space to start · P to pause · R to restart</p>
+        <p class="hint small">Gold star +10 · combo to ×5 · rainbow star +50 and +1 life · meteor −1 life</p>
+      </div>
+    </div>
+    <p class="foot">Starfall — a tiny browser game. <code>?seed=N</code> fixed RNG · <code>?demo=1</code> autopilot · <code>?t=SECONDS</code> jump to a moment.</p>
+  </main>
+  <script src="game.js"></script>
 </body>
 </html>

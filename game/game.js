@@ -1,663 +1,749 @@
-/* Starfall — catch the falling stars, dodge the meteors.
- *
- * Built from one prompt:
- *   "Build me a tiny browser game: catch the falling stars, dodge the
- *    meteors, 60 seconds on the clock, 3 lives, combos for streaks —
- *    and make it gorgeous."
- *
- * Vanilla JS, no dependencies, no network. Canvas 1080x1920 (9:16).
- * Play it with the mouse, touch, or the arrow keys. Space starts a
- * round, P pauses, R restarts after game over.
- *
- * Query params:
- *   ?demo=1      autopilot plays the round itself
- *   ?seed=N      fixed RNG seed (7 if omitted)
- *   ?t=SECONDS   jump the simulation straight to that time — the video
- *                build uses this to render exact frames
- *   ?autoplay=1  skip the title screen, start at once
- *
- * The simulation is deterministic for a given seed: everything the
- * round does draws from one seeded generator (mulberry32). Only the
- * visuals use Math.random (screen shake) and performance.now()
- * (twinkle, pulsing text) — neither feeds back into the round, so the
- * score for a seed is the same every time you run it.
- */
+/* Starfall — a tiny browser game, written from scratch for the
+   make.fun bounty "post-x-the-agent-builds-a-game-from-20261201-0800".
+   Vanilla JS, zero dependencies, no network. Open game/index.html
+   in a browser to play.
+
+   The game: 60 seconds, 3 lives. A glowing moon catcher slides
+   along the bottom (mouse, touch, or arrow keys). Catch gold stars
+   (+10, combos build a x2-x5 multiplier), rare rainbow stars
+   (+50 and +1 life). Dodge dark meteors (-1 life, screen shake,
+   1.2s of grace so hits cannot chain). Difficulty ramps over the
+   60 seconds. Best score is saved locally.
+
+   Deterministic core: a mulberry32 seeded RNG drives everything,
+   the simulation runs at a fixed 60 fps step, and `?seed=N`,
+   `?demo=1` (autopilot) and `?t=SECONDS` (jump the simulation)
+   make any moment reproducible. The pure simulation has no DOM
+   dependency, so Node can load this file and re-simulate rounds
+   headlessly through the `__starfall` hook (browser) or
+   `module.exports` (Node). */
+
 'use strict';
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const W = 1080, H = 1920;
+const W = 480;
+const H = 720;
+const DURATION = 60; // seconds per round
+const DT = 1 / 60; // fixed simulation step
+const CATCHER_Y = 648;
+const CATCHER_W = 112;
+const CATCHER_SPEED = 640; // px per second
+const GRACE_SECONDS = 1.2;
+const MAX_LIVES = 5;
 
-/* ----- the one seeded generator the whole round draws from ----- */
-const params = new URLSearchParams(location.search);
-let seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
-function mulberry32(a) {
+/* mulberry32: a small, fast, seedable PRNG. */
+function mulberry32(seed) {
+  let a = seed >>> 0;
   return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-let rand = mulberry32(seed);
-function reseed(s) { seed = (s >>> 0) || 7; rand = mulberry32(seed); }
 
-/* ----- round state ----- */
-const GAME_LEN = 60;          // seconds per round
-const START_LIVES = 3;
-const state = {
-  phase: 'title',             // title | playing | paused | over
-  endReason: 'time',          // 'time' (clock ran out) or 'lives' (all lives lost)
-  time: 0,                    // seconds elapsed in the round
-  timeLeft: GAME_LEN,
-  score: 0,
-  best: 0,
-  lives: START_LIVES,
-  combo: 0,                   // consecutive stars caught without a miss
-  mult: 1,                    // score multiplier from combo (1..5)
-  caught: 0,
-  missed: 0,                  // stars that hit the floor
-  meteorsDodged: 0,
-  meteorsHit: 0,
-  rainbowCaught: 0,
-  shake: 0,                   // screen-shake magnitude, decays
-  flash: 0,                   // red flash on meteor hit, decays
-  invuln: 0,                  // brief grace after a meteor hit — no chain deaths
-  catcherX: W / 2,
-  catcherTarget: W / 2,
-  catcherY: H - 260,
-  items: [],                  // falling {kind, x, y, vy, r, rot, vr, hue}
-  particles: [],              // burst sparks {x, y, vx, vy, life, max, color, size}
-  floats: [],                 // floating score text {x, y, text, life, color, size}
-  spawnAcc: 0,
-  speed: 1,                   // difficulty multiplier, ramps with time
-  lastTs: 0,
-  demo: params.get('demo') === '1',
-  autoplay: params.get('autoplay') === '1' || params.get('demo') === '1',
-};
-try { state.best = parseInt(localStorage.getItem('starfall-best') || '0', 10) || 0; } catch (e) { /* private mode */ }
-
-/* ----- background starfield: fixed, seeded once, never re-rolled ----- */
-const bgStars = [];
-{
-  const r = mulberry32(1337);
-  for (let i = 0; i < 150; i++) {
-    bgStars.push({ x: r() * W, y: r() * H, r: 0.6 + r() * 2.0, tw: r() * Math.PI * 2, sp: 0.4 + r() * 1.2 });
-  }
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-/* ----- tiny synth: soft blips, guarded (no audio until a gesture) ----- */
-let audioCtx = null;
-function beep(freq, dur, type, vol) {
-  try {
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') return;
-    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
-    o.type = type || 'sine'; o.frequency.value = freq;
-    g.gain.setValueAtTime(vol || 0.08, audioCtx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
-    o.connect(g); g.connect(audioCtx.destination);
-    o.start(); o.stop(audioCtx.currentTime + dur);
-  } catch (e) { /* audio unavailable — the game plays on silently */ }
-}
-function unlockAudio() { try { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); } catch (e) {} }
-
-/* ----- spawning -----
- * One roll decides the kind: meteors get likelier as the round goes on
- * (15% rising to 22%), and about 2% of the rest are rainbow bonus
- * stars. Fall speed grows with time and with the round's speed ramp.
- *
- * Fairness, so the round never boxes the player in: a fresh meteor must
- * spawn clear of recent ones, and at most 3 may be live at once. A
- * meteor that cannot spawn safely comes down as a star instead.
- * (The order of rand() calls here is part of the round's determinism:
- *  the roll, then x, then the fall speed, size, spin and hue, in that
- *  order — change it and a seed's score changes with it.) */
-function spawnItem() {
-  const t = state.time;
-  const meteorChance = Math.min(0.15 + t * 0.0013, 0.22); // more meteors late
-  const roll = rand();
-  let kind = 'star';
-  if (roll < meteorChance) kind = 'meteor';
-  else if (roll > 0.98) kind = 'rainbow';                 // rare bonus star
-  const speedBase = (300 + t * 7) * state.speed;
-  if (kind === 'meteor') {
-    const liveMeteors = state.items.filter(i => i.kind === 'meteor');
-    let x = 70 + rand() * (W - 140);
-    if (liveMeteors.length >= 3) kind = 'star';
-    else {
-      for (let tries = 0; tries < 3; tries++) {
-        const blocked = liveMeteors.some(m => m.y < 500 && Math.abs(m.x - x) < 240);
-        if (!blocked) break;
-        x = 70 + rand() * (W - 140);
-        if (tries === 2) kind = 'star';
-      }
-    }
-    if (kind === 'meteor') {
-      state.items.push({
-        kind, x, y: -60,
-        vy: speedBase * (0.85 + rand() * 0.5) * 1.05,
-        r: 34 + rand() * 14, rot: rand() * Math.PI * 2, vr: (rand() - 0.5) * 2.4, hue: 45,
-      });
-      return;
-    }
-  }
-  const item = {
-    kind,
-    x: 70 + rand() * (W - 140),
-    y: -60,
-    vy: speedBase * (0.85 + rand() * 0.5) * (kind === 'meteor' ? 1.05 : 1),
-    r: kind === 'meteor' ? 34 + rand() * 14 : 30 + rand() * 10,
-    rot: rand() * Math.PI * 2,
-    vr: (rand() - 0.5) * 2.4,
-    hue: kind === 'rainbow' ? 0 : 45 + rand() * 8,
+/* A fresh game state for the given seed. Nothing is drawn here;
+   this is the pure simulation state. */
+function createGame(seed) {
+  const g = {
+    seed: seed >>> 0,
+    rng: mulberry32(seed),
+    time: 0,
+    score: 0,
+    lives: 3,
+    streak: 0, // consecutive catches since the last miss or hit
+    mult: 1, // combo multiplier, x1..x5
+    catcherX: W / 2,
+    targetX: W / 2,
+    dodgeX: null, // autopilot's committed dodge target, while dodging
+    items: [], // falling {kind, x, y, vy, vx, r, rot, spin, hue}
+    particles: [], // catch bursts {x, y, vx, vy, life, maxLife, color, size}
+    shake: 0, // remaining screen-shake strength
+    grace: 0, // remaining invulnerability after a meteor hit
+    phase: 'ready', // ready | playing | paused | over
+    spawnIn: 0.45, // seconds until the next spawn
+    over: false,
+    best: 0,
+    stats: {
+      caught: 0,
+      missed: 0,
+      meteorsDodged: 0,
+      meteorsHit: 0,
+      rainbows: 0,
+      bestStreak: 0,
+    },
   };
-  state.items.push(item);
+  return g;
 }
 
-/* ----- particles & floating text -----
- * Bursts also draw from the seeded generator (angle, speed, lifetime,
- * size — four draws per spark, in that order), so a catch or a hit
- * spends the same draws every time a seed is run. */
-function burst(x, y, color, n, power) {
+/* Reset a game in place to a fresh round with the same seed. */
+function resetGame(g) {
+  const fresh = createGame(g.seed);
+  fresh.best = g.best;
+  for (const k of Object.keys(fresh)) g[k] = fresh[k];
+}
+
+/* Spawn one falling item. The mix and the pace ramp with time:
+   meteors get more common, everything falls faster and spawns
+   closer together as the 60 seconds run down. */
+function spawnItem(g) {
+  const ramp = Math.min(1, g.time / DURATION);
+  const roll = g.rng();
+  const meteorP = 0.12 + 0.12 * ramp;
+  let kind = 'star';
+  if (roll < meteorP) kind = 'meteor';
+  else if (roll < meteorP + 0.045) kind = 'rainbow';
+  const fast = kind === 'meteor';
+  const vy = fast
+    ? 270 + g.rng() * 120 + ramp * 130
+    : 150 + g.rng() * 80 + ramp * 120;
+  g.items.push({
+    kind,
+    x: 26 + g.rng() * (W - 52),
+    y: -18,
+    vy,
+    vx: (g.rng() - 0.5) * 36,
+    r: fast ? 13 : 11,
+    rot: g.rng() * Math.PI * 2,
+    spin: (g.rng() - 0.5) * 2.4,
+    hue: g.rng() * 360,
+  });
+}
+
+/* A little burst of glowing sparks where a star was caught. */
+function burst(g, x, y, color, n) {
   for (let i = 0; i < n; i++) {
-    const a = rand() * Math.PI * 2, sp = (60 + rand() * power);
-    state.particles.push({
-      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
-      life: 0, max: 0.5 + rand() * 0.5, color, size: 3 + rand() * 6,
+    const a = g.rng() * Math.PI * 2;
+    const sp = 60 + g.rng() * 220;
+    g.particles.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp - 60,
+      life: 0.45 + g.rng() * 0.35,
+      maxLife: 0.8,
+      color,
+      size: 2 + g.rng() * 3,
     });
   }
 }
-function addFloat(x, y, text, color, size) {
-  state.floats.push({ x, y, text, life: 0, color, size: size || 44 });
+
+function endGame(g) {
+  g.phase = 'over';
+  g.over = true;
+  if (g.score > g.best) g.best = g.score;
 }
 
-/* ----- scoring -----
- * A star is +10, a rainbow star +50, both times the combo multiplier
- * (x1 up to x5: +1 step every 4 catches in a row). A rainbow also
- * hands back a life when one is missing. A meteor costs a life and
- * resets the combo, then grants 1.2s of grace so hits cannot chain —
- * a meteor caught inside the grace window is counted dodged instead.
- * A star that hits the floor breaks the combo. */
-function catchStar(item) {
-  state.caught++;
-  state.combo++;
-  state.mult = Math.min(1 + Math.floor(state.combo / 4), 5);
-  const pts = (item.kind === 'rainbow' ? 50 : 10) * state.mult;
-  state.score += pts;
-  if (item.kind === 'rainbow') {
-    state.rainbowCaught++;
-    if (state.lives < START_LIVES) { state.lives++; addFloat(item.x, item.y - 130, '+1 LIFE ♥', '#ff8fa3', 46); }
+/* One fixed 1/60s simulation step. Does nothing unless the game
+   is playing, so the same function drives live play, the
+   autopilot and headless re-simulation. */
+function stepGame(g) {
+  if (g.phase !== 'playing') return;
+  g.time += DT;
+  if (g.time >= DURATION) {
+    g.time = DURATION;
+    endGame(g);
+    return;
   }
-  burst(item.x, item.y, item.kind === 'rainbow' ? '#ff9dff' : '#ffd94d', item.kind === 'rainbow' ? 26 : 16, 320);
-  addFloat(item.x, item.y - 20, '+' + pts, item.kind === 'rainbow' ? '#ff9dff' : '#ffe98a', item.kind === 'rainbow' ? 56 : 44);
-  if (state.mult >= 3) addFloat(item.x, item.y - 80, 'COMBO x' + state.mult, '#7df9ff', 40);
-  beep(520 + Math.min(state.combo, 12) * 40, 0.14, 'sine', 0.07);
-  if (item.kind === 'rainbow') beep(1040, 0.25, 'triangle', 0.08);
-}
-function hitMeteor(item) {
-  if (state.invuln > 0) { state.meteorsDodged++; return; } // grace period: it whistles past
-  state.meteorsHit++;
-  state.lives--;
-  state.invuln = 1.2;
-  state.combo = 0; state.mult = 1;
-  state.shake = 26; state.flash = 1;
-  burst(item.x, state.catcherY, '#ff5a4d', 30, 420);
-  addFloat(state.catcherX, state.catcherY - 90, 'OUCH! -1 LIFE', '#ff6b5e', 52);
-  beep(140, 0.3, 'sawtooth', 0.09);
-  if (state.lives <= 0) endRound('lives');
-}
-function missStar(item) {
-  state.missed++;
-  state.combo = 0; state.mult = 1;
-  addFloat(item.x, H - 420, 'miss', 'rgba(255,255,255,0.55)', 36);
-}
+  const ramp = Math.min(1, g.time / DURATION);
 
-/* ----- round flow ----- */
-function startRound() {
-  state.phase = 'playing';
-  state.endReason = 'time';
-  state.time = 0; state.timeLeft = GAME_LEN;
-  state.score = 0; state.lives = START_LIVES;
-  state.combo = 0; state.mult = 1;
-  state.caught = 0; state.missed = 0;
-  state.meteorsDodged = 0; state.meteorsHit = 0; state.rainbowCaught = 0;
-  state.items = []; state.particles = []; state.floats = [];
-  state.spawnAcc = 0; state.speed = 1;
-  state.shake = 0; state.flash = 0; state.invuln = 0;
-  state.catcherX = W / 2; state.catcherTarget = W / 2;
-  reseed(seed);
-}
-function endRound(reason) {
-  state.phase = 'over';
-  state.endReason = reason || 'time';
-  if (state.score > state.best) {
-    state.best = state.score;
-    try { localStorage.setItem('starfall-best', String(state.best)); } catch (e) {}
+  g.spawnIn -= DT;
+  if (g.spawnIn <= 0) {
+    spawnItem(g);
+    g.spawnIn = (0.48 - 0.20 * ramp) * (0.85 + g.rng() * 0.3);
   }
-}
 
-/* ----- update -----
- * One step of dt seconds. Effects decay first, then — only while a
- * round is playing — the clock runs, the spawn rate rises (an item
- * every 0.62s at the start, every 0.34s by the end), the autopilot
- * steers in demo mode, the catcher eases toward its target, and every
- * falling item moves and is resolved: caught in the basket, or gone
- * past the floor. The round ends when the clock runs out. */
-function update(dt) {
-  // decay effects always
-  state.shake = Math.max(0, state.shake - dt * 60);
-  state.flash = Math.max(0, state.flash - dt * 2.2);
-  state.invuln = Math.max(0, state.invuln - dt);
-  for (const p of state.particles) { p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 500 * dt; }
-  state.particles = state.particles.filter(p => p.life < p.max);
-  for (const f of state.floats) { f.life += dt; f.y -= 70 * dt; }
-  state.floats = state.floats.filter(f => f.life < 1.1);
-  if (state.phase !== 'playing') return;
+  // The catcher glides toward its target at a capped speed.
+  const dx = g.targetX - g.catcherX;
+  const maxMove = CATCHER_SPEED * DT;
+  g.catcherX += Math.max(-maxMove, Math.min(maxMove, dx));
+  g.catcherX = clamp(g.catcherX, CATCHER_W / 2, W - CATCHER_W / 2);
 
-  state.time += dt;
-  state.timeLeft = Math.max(0, GAME_LEN - state.time);
-  state.speed = 1 + state.time / GAME_LEN * 0.9; // ~1.9x by the end
+  if (g.grace > 0) g.grace -= DT;
+  if (g.shake > 0) g.shake = Math.max(0, g.shake - DT * 30);
 
-  // spawn: faster as the round goes on
-  const interval = Math.max(0.62 - state.time * 0.005, 0.34);
-  state.spawnAcc += dt;
-  while (state.spawnAcc >= interval) { state.spawnAcc -= interval; spawnItem(); }
+  for (let i = g.items.length - 1; i >= 0; i--) {
+    const it = g.items[i];
+    it.y += it.vy * DT;
+    it.x += it.vx * DT;
+    it.rot += it.spin * DT;
+    if (it.x < 14) { it.x = 14; it.vx = Math.abs(it.vx); }
+    if (it.x > W - 14) { it.x = W - 14; it.vx = -Math.abs(it.vx); }
 
-  // autopilot (demo mode + video capture): chase the lowest star, shun meteors
-  if (state.demo) autopilot(dt);
-
-  // catcher eases toward its target (fast, slightly laggy = feels alive)
-  const dx = state.catcherTarget - state.catcherX;
-  state.catcherX += dx * Math.min(1, dt * 20);
-
-  // move + resolve items
-  const catchY = state.catcherY, catchHalf = 140;
-  for (let i = state.items.length - 1; i >= 0; i--) {
-    const it = state.items[i];
-    it.y += it.vy * dt; it.rot += it.vr * dt;
-    const inCatcherBand = Math.abs(it.y - catchY) < 46;
-    const inCatcherX = Math.abs(it.x - state.catcherX) < catchHalf;
-    if (inCatcherBand && inCatcherX) {
-      if (it.kind === 'meteor') hitMeteor(it); else catchStar(it);
-      state.items.splice(i, 1);
+    const inZone = it.y >= CATCHER_Y - 14 && it.y <= CATCHER_Y + 24;
+    const linedUp = Math.abs(it.x - g.catcherX) <= CATCHER_W / 2 + 8;
+    if (inZone && linedUp) {
+      if (it.kind === 'meteor') {
+        if (g.grace <= 0) {
+          g.lives -= 1;
+          g.streak = 0;
+          g.mult = 1;
+          g.grace = GRACE_SECONDS;
+          g.shake = 16;
+          g.stats.meteorsHit += 1;
+          burst(g, it.x, CATCHER_Y, '#ff5544', 16);
+          g.items.splice(i, 1);
+          if (g.lives <= 0) { endGame(g); return; }
+        }
+        // While grace lasts the meteor falls straight through.
+      } else {
+        g.streak += 1;
+        g.mult = Math.min(1 + Math.floor(g.streak / 5), 5);
+        if (g.streak > g.stats.bestStreak) g.stats.bestStreak = g.streak;
+        if (it.kind === 'rainbow') {
+          g.score += 50 * g.mult;
+          g.lives = Math.min(MAX_LIVES, g.lives + 1);
+          g.stats.rainbows += 1;
+          burst(g, it.x, CATCHER_Y, '#ff9dff', 22);
+        } else {
+          g.score += 10 * g.mult;
+          burst(g, it.x, CATCHER_Y, '#ffd94d', 10);
+        }
+        g.stats.caught += 1;
+        g.items.splice(i, 1);
+      }
       continue;
     }
-    if (it.y > H + 80) {
-      if (it.kind === 'meteor') state.meteorsDodged++;
-      else missStar(it);
-      state.items.splice(i, 1);
-    }
-  }
-  if (state.timeLeft <= 0 && state.phase === 'playing') endRound('time');
-}
 
-/* ----- autopilot: simple but good — it wins rounds -----
- * Every frame it samples candidate positions across the screen and
- * picks the one that is safest from incoming meteors while nearest
- * the lowest star. Dodging is scored, not hard-coded, so two meteors
- * at once still leave it somewhere safe to stand. */
-function autopilot(dt) {
-  // the star that lands soonest decides the reward
-  let tgt = null, tgtY = -1;
-  for (const it of state.items) {
-    if (it.kind === 'meteor') continue;
-    if (it.y > tgtY && it.y < state.catcherY - 40) { tgt = it; tgtY = it.y; }
-  }
-  let bestX = state.catcherX, bestScore = -Infinity;
-  for (let cx = 90; cx <= W - 90; cx += 60) {
-    let danger = 0;
-    for (const it of state.items) {
-      if (it.kind !== 'meteor') continue;
-      const tHit = (state.catcherY - it.y) / Math.max(1, it.vy);
-      if (tHit > 0 && tHit < 1.4) {
-        const d = Math.abs(it.x - cx);
-        if (d < 220) danger += (1.4 - tHit) * (220 - d) / 220;
+    if (it.y > H + 16) {
+      if (it.kind === 'meteor') {
+        g.stats.meteorsDodged += 1;
+      } else {
+        // A star that hits the ground breaks the combo.
+        g.stats.missed += 1;
+        g.streak = 0;
+        g.mult = 1;
       }
+      g.items.splice(i, 1);
     }
-    let reward = 0;
-    if (tgt) reward = Math.max(0, 1 - Math.abs(tgt.x - cx) / 540) * (tgt.kind === 'rainbow' ? 1.5 : 1);
-    const stay = Math.max(0, 1 - Math.abs(cx - state.catcherX) / 540) * 0.15; // avoid jitter
-    const score = reward + stay - danger * 2.2;
-    if (score > bestScore) { bestScore = score; bestX = cx; }
   }
-  state.catcherTarget = bestX;
-  void dt;
+
+  for (let i = g.particles.length - 1; i >= 0; i--) {
+    const p = g.particles[i];
+    p.life -= DT;
+    p.x += p.vx * DT;
+    p.y += p.vy * DT;
+    p.vy += 220 * DT;
+    if (p.life <= 0) g.particles.splice(i, 1);
+  }
 }
 
-/* ----- drawing: the falling things ----- */
-function drawStar(x, y, r, rot, color, glow) {
-  ctx.save();
-  ctx.translate(x, y); ctx.rotate(rot);
-  ctx.shadowColor = glow; ctx.shadowBlur = 26;
-  ctx.fillStyle = color;
+/* The autopilot: survival first, then points. It predicts where
+   every meteor will land and when, never chases a star into a
+   meteor's landing zone or across one, and when the catcher
+   itself is in danger it commits to one safe spot until the
+   threat is past — re-planning every step made it ping-pong
+   between a star and a dodge and walk into meteors. */
+function autopilotStep(g) {
+  if (g.phase !== 'playing') return;
+  const HALF = CATCHER_W / 2;
+
+  // Where and when each live meteor will reach the catcher line.
+  const threats = [];
+  for (const it of g.items) {
+    if (it.kind !== 'meteor') continue;
+    const tHit = (CATCHER_Y - it.y) / it.vy;
+    if (tHit < 0 || tHit > 2.5) continue;
+    threats.push({ landX: it.x + it.vx * tHit, tHit });
+  }
+  // Is position x dangerous at time t (a meteor lands on it)?
+  const dangerous = (x, t) => {
+    for (const th of threats) {
+      if (Math.abs(th.landX - x) < HALF + 42 && Math.abs(th.tHit - t) < 0.6) return true;
+    }
+    return false;
+  };
+  // Would the run from the catcher to landX cross a meteor's
+  // landing zone at the moment that meteor arrives? The catcher
+  // only spends ~0.3s in any one spot, so compare the time it
+  // will be at the meteor's landing spot with the meteor's
+  // arrival time — not just whether the zones overlap.
+  const pathClear = (landX, tHit) => {
+    const lo = Math.min(g.catcherX, landX) - HALF - 10;
+    const hi = Math.max(g.catcherX, landX) + HALF + 10;
+    for (const th of threats) {
+      if (th.landX < lo || th.landX > hi) continue;
+      const tc = Math.abs(th.landX - g.catcherX) / CATCHER_SPEED;
+      if (tc > tHit + 0.2) continue;
+      if (Math.abs(th.tHit - tc) < 0.4) return false;
+    }
+    return true;
+  };
+  // Is the catcher itself about to be hit?
+  let inDanger = false;
+  for (const th of threats) {
+    if (th.tHit < 1.5 && Math.abs(th.landX - g.catcherX) < HALF + 42) {
+      inDanger = true;
+      break;
+    }
+  }
+
+  // A dodge, once started, is committed: keep heading for the
+  // same safe spot until no meteor threatens the catcher any
+  // more. Re-planning every step is what made the catcher
+  // ping-pong between a star and a dodge and walk into meteors.
+  if (g.dodgeX !== null) {
+    const stillThreat = inDanger || threats.some(
+      (th) => th.tHit < 0.9 && Math.abs(th.landX - g.catcherX) < 130
+    );
+    if (stillThreat || inDanger) {
+      g.targetX = clamp(g.dodgeX, HALF, W - HALF);
+      return;
+    }
+    g.dodgeX = null;
+  }
+
+  // Chase the soonest star (or rainbow) whose landing spot is
+  // safe when it arrives and whose run there crosses no meteor —
+  // but never while the catcher is in danger.
+  let bestIt = null;
+  let bestT = Infinity;
+  for (const it of g.items) {
+    if (it.kind === 'meteor') continue;
+    const tHit = (CATCHER_Y - it.y) / it.vy;
+    if (tHit < 0 || tHit > 3) continue;
+    const landX = it.x + it.vx * tHit;
+    if (dangerous(landX, tHit)) continue;
+    if (!pathClear(landX, tHit)) continue;
+    if (tHit < bestT) { bestT = tHit; bestIt = it; }
+  }
+  if (bestIt && !inDanger) {
+    const landX = bestIt.x + bestIt.vx * bestT;
+    g.targetX = clamp(landX, HALF, W - HALF);
+    return;
+  }
+
+  // Dodge: among candidate spots, take the nearest one clear of
+  // every meteor's landing zone, without crossing a live meteor
+  // to get there. The current target is a candidate too, so a
+  // dodge in progress is not abandoned for a marginally nearer spot.
+  const candidates = [];
+  for (let x = HALF; x <= W - HALF; x += 24) candidates.push(x);
+  candidates.push(g.targetX);
+  let bestX = g.catcherX;
+  let bestScore = -Infinity;
+  for (const x of candidates) {
+    let minClear = Infinity;
+    let crossPenalty = 0;
+    for (const th of threats) {
+      if (th.tHit > 2.0) continue;
+      minClear = Math.min(minClear, Math.abs(th.landX - x));
+      const lo = Math.min(g.catcherX, x) - HALF - 10;
+      const hi = Math.max(g.catcherX, x) + HALF + 10;
+      if (th.tHit < 1.5 && th.landX > lo && th.landX < hi) crossPenalty = 500;
+    }
+    // No meteor near enough to matter: stay close instead of
+    // drifting to an edge (an infinite clearance must not win).
+    const clear = Number.isFinite(minClear) ? minClear : 500;
+    const safe = threats.length === 0 || clear > HALF + 42;
+    const score = (safe ? 1000 : 0) + clear - Math.abs(x - g.catcherX) * 0.6 - crossPenalty;
+    if (score > bestScore) { bestScore = score; bestX = x; }
+  }
+  g.targetX = clamp(bestX, HALF, W - HALF);
+  if (inDanger) g.dodgeX = g.targetX;
+}
+
+/* Restart from the seed and simulate forward to exactly `t`
+   seconds, with the autopilot playing, so any moment of a round
+   can be reproduced (used by `?t=` and by the video frames). */
+function jumpTo(g, t) {
+  resetGame(g);
+  g.phase = 'playing';
+  const target = clamp(t, 0, DURATION);
+  while (g.time < target - 1e-9 && g.phase === 'playing') {
+    autopilotStep(g);
+    stepGame(g);
+  }
+}
+
+/* ---------------- Rendering (browser only) ---------------- */
+
+/* A fixed field of background stars, so the sky never flickers
+   between frames. */
+const SKY = (() => {
+  const rng = mulberry32(20261201);
+  const stars = [];
+  for (let i = 0; i < 110; i++) {
+    stars.push({
+      x: rng() * W,
+      y: rng() * H,
+      r: 0.6 + rng() * 1.6,
+      phase: rng() * Math.PI * 2,
+      speed: 0.6 + rng() * 1.6,
+    });
+  }
+  return stars;
+})();
+
+function drawStarPath(ctx, x, y, r, rot) {
   ctx.beginPath();
   for (let i = 0; i < 10; i++) {
-    const ang = (i * Math.PI) / 5 - Math.PI / 2;
-    const rad = i % 2 === 0 ? r : r * 0.45;
-    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(ang) * rad, Math.sin(ang) * rad);
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const a = rot + (i * Math.PI) / 5 - Math.PI / 2;
+    const px = x + Math.cos(a) * rr;
+    const py = y + Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
   }
-  ctx.closePath(); ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
-  ctx.beginPath(); ctx.arc(-r * 0.18, -r * 0.2, r * 0.16, 0, Math.PI * 2); ctx.fill();
-  ctx.restore();
-}
-function drawMeteor(x, y, r, rot) {
-  ctx.save();
-  ctx.translate(x, y); ctx.rotate(rot);
-  ctx.shadowColor = '#ff3b2f'; ctx.shadowBlur = 30;
-  const g = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
-  g.addColorStop(0, '#ff8a5c'); g.addColorStop(0.45, '#c22e1f'); g.addColorStop(1, '#4a0d08');
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  for (let i = 0; i < 9; i++) {
-    const ang = (i / 9) * Math.PI * 2;
-    const rad = r * (0.78 + ((i * 37) % 10) / 10 * 0.35);
-    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(ang) * rad, Math.sin(ang) * rad);
-  }
-  ctx.closePath(); ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = 'rgba(255,220,180,0.9)';
-  ctx.beginPath(); ctx.arc(-r * 0.25, -r * 0.3, r * 0.2, 0, Math.PI * 2); ctx.fill();
-  ctx.restore();
+  ctx.closePath();
 }
 
-/* ----- drawing: the moon catcher ----- */
-function drawCatcher() {
-  const x = state.catcherX, y = state.catcherY;
-  ctx.save();
-  // blink while invulnerable after a meteor hit — the grace period is visible
-  if (state.invuln > 0) ctx.globalAlpha = 0.55 + 0.45 * Math.sin(performance.now() / 60);
-  ctx.shadowColor = '#8b5cf6'; ctx.shadowBlur = 34;
-  // crescent-moon basket: a glowing violet arc
-  ctx.strokeStyle = '#b79cff'; ctx.lineWidth = 16; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.arc(x, y, 108, Math.PI * 0.12, Math.PI * 0.88); ctx.stroke();
-  ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 30;
-  ctx.beginPath(); ctx.arc(x, y, 108, Math.PI * 0.18, Math.PI * 0.82); ctx.stroke();
-  ctx.shadowBlur = 0;
-  // moon face: two sleepy eyes + smile, so it reads as a character
-  ctx.fillStyle = '#efe7ff';
-  ctx.beginPath(); ctx.arc(x - 34, y - 18, 9, 0, Math.PI * 2); ctx.fill();
-  ctx.beginPath(); ctx.arc(x + 34, y - 18, 9, 0, Math.PI * 2); ctx.fill();
-  ctx.strokeStyle = '#efe7ff'; ctx.lineWidth = 7; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.arc(x, y + 6, 26, Math.PI * 0.15, Math.PI * 0.85); ctx.stroke();
-  ctx.restore();
-}
-
-/* ----- drawing: score, combo, timer, lives ----- */
-function drawHUD() {
-  ctx.save();
-  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-  // score
-  ctx.font = '800 92px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.92)';
-  ctx.shadowColor = 'rgba(255,217,77,0.7)'; ctx.shadowBlur = 22;
-  ctx.fillText(String(state.score).padStart(4, '0'), 48, 128);
-  ctx.shadowBlur = 0;
-  // combo multiplier
-  if (state.mult > 1) {
-    ctx.font = '800 54px "Inter", "Segoe UI", system-ui, sans-serif';
-    ctx.fillStyle = '#7df9ff';
-    ctx.fillText('x' + state.mult + ' COMBO', 52, 196);
-  }
-  // timer bar + seconds
-  const frac = state.timeLeft / GAME_LEN;
-  ctx.fillStyle = 'rgba(255,255,255,0.16)';
-  ctx.beginPath(); ctx.roundRect(48, 228, 420, 18, 9); ctx.fill();
-  ctx.fillStyle = frac > 0.25 ? '#ffd94d' : '#ff6b5e';
-  ctx.beginPath(); ctx.roundRect(48, 228, Math.max(18, 420 * frac), 18, 9); ctx.fill();
-  ctx.font = '700 44px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.9)';
-  ctx.fillText(Math.ceil(state.timeLeft) + 's', 486, 252);
-  // lives (hearts)
-  ctx.textAlign = 'right';
-  ctx.font = '72px "Inter", "Segoe UI", system-ui, sans-serif';
-  for (let i = 0; i < START_LIVES; i++) {
-    ctx.fillStyle = i < state.lives ? '#ff5d73' : 'rgba(255,255,255,0.18)';
-    ctx.fillText('♥', W - 48 - i * 84, 132);
-  }
-  ctx.restore();
-}
-
-/* ----- drawing: title, game-over, paused ----- */
-function drawTitle() {
-  ctx.save();
-  ctx.textAlign = 'center';
-  ctx.shadowColor = 'rgba(255,217,77,0.9)'; ctx.shadowBlur = 40;
-  ctx.font = '900 150px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = '#ffe98a';
-  ctx.fillText('STARFALL', W / 2, 700);
-  ctx.shadowBlur = 0;
-  ctx.font = '600 46px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.92)';
-  ctx.fillText('catch the stars · dodge the meteors', W / 2, 800);
-  ctx.font = '500 40px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.6)';
-  ctx.fillText('60 seconds · 3 lives · combos pay more · rainbow heals', W / 2, 872);
-  const pulse = 0.65 + 0.35 * Math.sin(performance.now() / 300);
-  ctx.globalAlpha = pulse;
-  ctx.font = '800 52px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = '#7df9ff';
-  ctx.fillText(state.demo ? '▶ autopilot playing…' : '▶ tap or press SPACE to play', W / 2, 1080);
-  ctx.globalAlpha = 1;
-  if (state.best > 0) {
-    ctx.font = '600 40px "Inter", "Segoe UI", system-ui, sans-serif';
-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.fillText('best score: ' + state.best, W / 2, 1180);
-  }
-  ctx.restore();
-}
-function drawGameOver() {
-  ctx.save();
-  ctx.fillStyle = 'rgba(7,3,18,0.55)';
+function drawSky(ctx, time) {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#070b24');
+  grad.addColorStop(0.55, '#141033');
+  grad.addColorStop(1, '#241536');
+  ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
-  ctx.textAlign = 'center';
-  ctx.font = '900 120px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = '#ffe98a';
-  ctx.shadowColor = 'rgba(255,217,77,0.8)'; ctx.shadowBlur = 34;
-  ctx.fillText(state.endReason === 'lives' ? 'GAME OVER' : "TIME'S UP!", W / 2, 640);
-  ctx.shadowBlur = 0;
-  ctx.font = '800 200px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText(String(state.score), W / 2, 880);
-  ctx.font = '600 46px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
-  ctx.fillText(state.caught + ' stars caught · ' + state.rainbowCaught + ' rainbow', W / 2, 980);
-  ctx.fillText(state.meteorsDodged + ' meteors dodged · ' + state.meteorsHit + ' hit · ' + state.missed + ' missed', W / 2, 1050);
-  if (state.score >= state.best && state.score > 0) {
-    ctx.fillStyle = '#7df9ff';
-    ctx.font = '800 52px "Inter", "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('★ NEW BEST! ★', W / 2, 1160);
-  } else {
-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.font = '600 42px "Inter", "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('best: ' + state.best, W / 2, 1160);
-  }
-  const pulse = 0.65 + 0.35 * Math.sin(performance.now() / 300);
-  ctx.globalAlpha = pulse;
-  ctx.fillStyle = '#7df9ff';
-  ctx.font = '800 52px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillText('press R or tap to play again', W / 2, 1300);
-  ctx.restore();
-}
-function drawPaused() {
-  ctx.save();
-  ctx.fillStyle = 'rgba(7,3,18,0.6)'; ctx.fillRect(0, 0, W, H);
-  ctx.textAlign = 'center';
-  ctx.font = '900 110px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText('PAUSED', W / 2, H / 2);
-  ctx.font = '600 44px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255,255,255,0.7)';
-  ctx.fillText('press P to resume', W / 2, H / 2 + 90);
-  ctx.restore();
-}
-
-/* ----- drawing: one frame -----
- * Night sky, nebula blobs, twinkling background stars, the falling
- * items, the sparks, the floating score text, the catcher, the HUD,
- * and the screen for whichever phase the round is in. The red flash
- * after a meteor hit is kept faint once the round is over, so the
- * game-over screen stays readable when a final hit ends the round. */
-function render(now) {
-  ctx.save();
-  // Visual-only jitter uses Math.random, never the seeded rand() —
-  // the simulation must stay deterministic for a given seed.
-  if (state.shake > 0.3) ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
-  // night sky
-  const sky = ctx.createLinearGradient(0, 0, 0, H);
-  sky.addColorStop(0, '#160b33'); sky.addColorStop(0.55, '#0b0620'); sky.addColorStop(1, '#070312');
-  ctx.fillStyle = sky; ctx.fillRect(-40, -40, W + 80, H + 80);
-  // nebula blobs
-  ctx.globalAlpha = 0.16;
-  ctx.fillStyle = '#7c3aed';
-  ctx.beginPath(); ctx.ellipse(220, 480, 300, 200, 0.4, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#db2777';
-  ctx.beginPath(); ctx.ellipse(880, 1150, 340, 220, -0.3, 0, Math.PI * 2); ctx.fill();
-  ctx.globalAlpha = 1;
-  // twinkling background stars
-  for (const s of bgStars) {
-    ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(now / 900 * s.sp + s.tw));
+  for (const s of SKY) {
+    const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(time * s.speed + s.phase));
+    ctx.globalAlpha = tw;
     ctx.fillStyle = '#cfe4ff';
-    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
   }
   ctx.globalAlpha = 1;
-  // falling items
-  for (const it of state.items) {
-    if (it.kind === 'meteor') drawMeteor(it.x, it.y, it.r, it.rot);
-    else if (it.kind === 'rainbow') drawStar(it.x, it.y, it.r, it.rot, '#ff9dff', '#ff5df2');
-    else drawStar(it.x, it.y, it.r, it.rot, '#ffd94d', '#ffb700');
+  // A slow shooting star, for atmosphere.
+  const cycle = time % 9;
+  if (cycle < 1.2) {
+    const sx = 60 + cycle * 320;
+    const sy = 50 + cycle * 130;
+    const tail = ctx.createLinearGradient(sx, sy, sx - 70, sy - 28);
+    tail.addColorStop(0, 'rgba(255,255,255,0.9)');
+    tail.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.strokeStyle = tail;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx - 70, sy - 28);
+    ctx.stroke();
   }
-  // particles
-  for (const p of state.particles) {
-    ctx.globalAlpha = Math.max(0, 1 - p.life / p.max);
-    ctx.fillStyle = p.color;
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * (1 - p.life / p.max * 0.5), 0, Math.PI * 2); ctx.fill();
+}
+
+function drawCatcher(ctx, g) {
+  const x = g.catcherX;
+  const y = CATCHER_Y;
+  ctx.save();
+  ctx.shadowColor = '#ffe9a8';
+  ctx.shadowBlur = 26;
+  // Crescent moon: a bright disc with a bite taken out of it.
+  ctx.fillStyle = '#ffdf6b';
+  ctx.beginPath();
+  ctx.arc(x, y, 26, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.beginPath();
+  ctx.arc(x + 13, y - 6, 22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  // The glowing dish the moon sits in.
+  ctx.save();
+  ctx.shadowColor = '#ffd94d';
+  ctx.shadowBlur = 18;
+  ctx.strokeStyle = '#ffe9a8';
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(x, y + 8, CATCHER_W / 2 - 6, 0.15 * Math.PI, 0.85 * Math.PI);
+  ctx.stroke();
+  ctx.restore();
+  if (g.grace > 0 && Math.floor(g.time * 12) % 2 === 0) {
+    ctx.save();
+    ctx.globalAlpha = 0.5;
+    ctx.strokeStyle = '#8be9ff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, 38, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
-  ctx.globalAlpha = 1;
-  // floating score text
-  ctx.textAlign = 'center';
-  for (const f of state.floats) {
-    ctx.globalAlpha = Math.max(0, 1 - f.life / 1.1);
-    ctx.font = '800 ' + f.size + 'px "Inter", "Segoe UI", system-ui, sans-serif';
-    ctx.fillStyle = f.color;
-    ctx.fillText(f.text, f.x, f.y);
-  }
-  ctx.globalAlpha = 1;
-  if (state.phase !== 'title') drawCatcher();
-  if (state.phase === 'playing' || state.phase === 'paused' || state.phase === 'over') drawHUD();
-  if (state.phase === 'title') drawTitle();
-  if (state.phase === 'over') drawGameOver();
-  if (state.phase === 'paused') drawPaused();
-  // red flash on meteor hit — capped once the round is over
-  const flashCap = state.phase === 'over' ? 0.05 : 0.22;
-  if (state.flash > 0.01) {
-    ctx.fillStyle = 'rgba(255,40,30,' + Math.min(state.flash * 0.22, flashCap).toFixed(3) + ')';
-    ctx.fillRect(-40, -40, W + 80, H + 80);
+}
+
+function drawItem(ctx, g, it) {
+  ctx.save();
+  if (it.kind === 'meteor') {
+    ctx.shadowColor = '#ff4433';
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = '#2b2530';
+    ctx.beginPath();
+    ctx.arc(it.x, it.y, it.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ff6a4d';
+    ctx.beginPath();
+    ctx.arc(it.x - 4, it.y - 3, 3, 0, Math.PI * 2);
+    ctx.arc(it.x + 4, it.y + 4, 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,106,77,0.55)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(it.x, it.y - it.r);
+    ctx.lineTo(it.x - it.vx * 0.08, it.y - it.r - it.vy * 0.08);
+    ctx.stroke();
+  } else if (it.kind === 'rainbow') {
+    const hue = (it.hue + g.time * 120) % 360;
+    ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+    ctx.shadowBlur = 20;
+    ctx.fillStyle = `hsl(${hue}, 100%, 72%)`;
+    drawStarPath(ctx, it.x, it.y, it.r + 2, it.rot);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffffff';
+    drawStarPath(ctx, it.x, it.y, it.r * 0.45, it.rot);
+    ctx.fill();
+  } else {
+    ctx.shadowColor = '#ffd94d';
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = '#ffd94d';
+    drawStarPath(ctx, it.x, it.y, it.r, it.rot);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#fff6c8';
+    drawStarPath(ctx, it.x, it.y, it.r * 0.45, it.rot);
+    ctx.fill();
   }
   ctx.restore();
 }
 
-/* ----- input: pointer, keys, tab hiding ----- */
-function pointerToX(clientX) {
-  const rect = canvas.getBoundingClientRect();
-  return (clientX - rect.left) / rect.width * W;
-}
-function onPointer(clientX) {
-  unlockAudio();
-  if (state.demo) return; // autopilot owns the catcher in demo mode
-  state.catcherTarget = Math.max(90, Math.min(W - 90, pointerToX(clientX)));
-  if (state.phase === 'title') startRound();
-  else if (state.phase === 'over') startRound();
-}
-canvas.addEventListener('pointermove', e => onPointer(e.clientX));
-canvas.addEventListener('pointerdown', e => onPointer(e.clientX));
-const keys = {};
-window.addEventListener('keydown', e => {
-  unlockAudio();
-  keys[e.key] = true;
-  if (e.key === ' ' || e.key === 'Enter') {
-    e.preventDefault();
-    if (state.phase === 'title' || state.phase === 'over') startRound();
-  } else if (e.key === 'p' || e.key === 'P') {
-    if (state.phase === 'playing') state.phase = 'paused';
-    else if (state.phase === 'paused') state.phase = 'playing';
-  } else if (e.key === 'r' || e.key === 'R') {
-    if (state.phase === 'over' || state.phase === 'paused') startRound();
+function drawParticles(ctx, g) {
+  for (const p of g.particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
   }
-});
-window.addEventListener('keyup', e => { keys[e.key] = false; });
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && state.phase === 'playing') state.phase = 'paused';
-});
-function keyboardSteer(dt) {
-  if (state.demo) return;
-  const speed = 1500;
-  if (keys['ArrowLeft'] || keys['a']) state.catcherTarget -= speed * dt;
-  if (keys['ArrowRight'] || keys['d']) state.catcherTarget += speed * dt;
-  state.catcherTarget = Math.max(90, Math.min(W - 90, state.catcherTarget));
+  ctx.globalAlpha = 1;
 }
 
-/* ----- deterministic jump: ?t=SECONDS (video build) -----
- * Re-simulate from the start at exactly 60 steps a second. The video
- * capture renders any second of a round this way, and the play-test
- * numbers come from running a whole round this way. */
-function jumpTo(seconds) {
-  startRound();
-  const step = 1 / 60;
-  let t = 0;
-  while (t < seconds && state.phase === 'playing') {
-    keyboardSteer(step);
-    update(step);
-    t += step;
+function drawHud(ctx, g) {
+  ctx.save();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 26px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.shadowColor = 'rgba(0,0,0,0.6)';
+  ctx.shadowBlur = 6;
+  ctx.fillText(String(g.score), 16, 12);
+  ctx.font = '600 15px system-ui, sans-serif';
+  ctx.fillStyle = '#cfe4ff';
+  ctx.fillText('BEST ' + g.best, 16, 44);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffe9a8';
+  ctx.font = '700 22px system-ui, sans-serif';
+  const left = Math.max(0, DURATION - g.time);
+  ctx.fillText(Math.ceil(left) + 's', W - 16, 14);
+  // Lives as little moons.
+  for (let i = 0; i < g.lives; i++) {
+    const lx = W - 26 - i * 26;
+    ctx.fillStyle = '#ffdf6b';
+    ctx.beginPath();
+    ctx.arc(lx, 58, 8, 0, Math.PI * 2);
+    ctx.fill();
   }
+  if (g.mult > 1) {
+    ctx.textAlign = 'center';
+    ctx.font = '800 30px system-ui, sans-serif';
+    ctx.fillStyle = '#ff9dff';
+    ctx.shadowColor = '#ff9dff';
+    ctx.shadowBlur = 16;
+    ctx.fillText('COMBO x' + g.mult, W / 2, 64);
+  }
+  ctx.restore();
 }
 
-/* ----- main loop -----
- * Real time drives it: dt is the gap since the last frame, clamped
- * to 0.05s so a tab switch cannot jump the round forward. */
-function frame(ts) {
-  const now = ts || 0;
-  let dt = state.lastTs ? (now - state.lastTs) / 1000 : 0.016;
-  state.lastTs = now;
-  dt = Math.min(dt, 0.05); // clamp tab-switch jumps
-  keyboardSteer(dt);
-  update(dt);
-  render(now);
+function render(ctx, g) {
+  ctx.save();
+  if (g.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * g.shake, (Math.random() - 0.5) * g.shake);
+  }
+  drawSky(ctx, g.time);
+  for (const it of g.items) drawItem(ctx, g, it);
+  drawParticles(ctx, g);
+  drawCatcher(ctx, g);
+  drawHud(ctx, g);
+  ctx.restore();
+}
+
+/* ---------------- Browser wiring (skipped under Node) ---------------- */
+
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+  const params = new URLSearchParams(window.location.search);
+  const seed = Number(params.get('seed')) || ((Math.random() * 1e9) | 0);
+  const demo = params.get('demo') === '1';
+  const jumpT = params.get('t') !== null ? Number(params.get('t')) : null;
+
+  const game = createGame(seed);
+  try {
+    const saved = Number(window.localStorage.getItem('starfall-best') || 0);
+    if (Number.isFinite(saved) && saved > 0) game.best = saved;
+  } catch (e) { /* private mode: best score just won't persist */ }
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const overlay = document.getElementById('overlay');
+  const overlayTitle = document.getElementById('overlay-title');
+  const overlayText = document.getElementById('overlay-text');
+  const overlayButton = document.getElementById('overlay-button');
+
+  // Crisp rendering on high-DPI screens.
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.scale(dpr, dpr);
+
+  function showOverlay(title, text, button) {
+    overlayTitle.textContent = title;
+    overlayText.textContent = text;
+    overlayButton.textContent = button;
+    overlay.classList.remove('hidden');
+  }
+  function hideOverlay() {
+    overlay.classList.add('hidden');
+  }
+
+  function showReady() {
+    game.phase = 'ready';
+    showOverlay(
+      'STARFALL',
+      'Catch the falling stars. Dodge the meteors. 60 seconds, 3 lives — combos to x5. Best: ' + game.best,
+      '▶ Start'
+    );
+  }
+  function showOver() {
+    const bestLine = game.score >= game.best && game.score > 0
+      ? 'New best!'
+      : 'Best: ' + game.best;
+    showOverlay(
+      'Time!',
+      'Score ' + game.score + ' · ' + game.stats.caught + ' stars caught · ' + bestLine,
+      '↻ Play again'
+    );
+  }
+
+  function startRound() {
+    resetGame(game);
+    try {
+      const saved = Number(window.localStorage.getItem('starfall-best') || 0);
+      if (Number.isFinite(saved) && saved > 0) game.best = saved;
+    } catch (e) { /* ignore */ }
+    game.phase = 'playing';
+    hideOverlay();
+  }
+
+  function togglePause() {
+    if (game.phase === 'playing') {
+      game.phase = 'paused';
+      showOverlay('Paused', 'Score ' + game.score + ' · ' + Math.ceil(DURATION - game.time) + 's left', '▶ Resume');
+    } else if (game.phase === 'paused') {
+      game.phase = 'playing';
+      hideOverlay();
+    }
+  }
+
+  function pointerToX(clientX) {
+    const rect = canvas.getBoundingClientRect();
+    return ((clientX - rect.left) / rect.width) * W;
+  }
+
+  canvas.addEventListener('pointermove', (e) => {
+    game.targetX = clamp(pointerToX(e.clientX), CATCHER_W / 2, W - CATCHER_W / 2);
+    if (game.phase === 'ready') startRound();
+  });
+  canvas.addEventListener('pointerdown', (e) => {
+    game.targetX = clamp(pointerToX(e.clientX), CATCHER_W / 2, W - CATCHER_W / 2);
+    if (game.phase === 'ready' || game.phase === 'over') startRound();
+  });
+  overlayButton.addEventListener('click', () => {
+    if (game.phase === 'paused') togglePause();
+    else startRound();
+  });
+
+  const keys = {};
+  window.addEventListener('keydown', (e) => {
+    keys[e.code] = true;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (game.phase === 'ready' || game.phase === 'over') startRound();
+      else if (game.phase === 'paused') togglePause();
+    } else if (e.code === 'KeyP') {
+      togglePause();
+    } else if (e.code === 'KeyR') {
+      startRound();
+    }
+  });
+  window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+  function applyKeys() {
+    if (keys.ArrowLeft || keys.KeyA) {
+      game.targetX = clamp(game.targetX - CATCHER_SPEED * DT * 2, CATCHER_W / 2, W - CATCHER_W / 2);
+    }
+    if (keys.ArrowRight || keys.KeyD) {
+      game.targetX = clamp(game.targetX + CATCHER_SPEED * DT * 2, CATCHER_W / 2, W - CATCHER_W / 2);
+    }
+  }
+
+  // Fixed-step loop: the simulation always advances in 1/60s
+  // steps, however fast or slow the display refreshes.
+  let last = performance.now();
+  let acc = 0;
+  let savedBest = game.best;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    let elapsed = (now - last) / 1000;
+    last = now;
+    if (elapsed > 0.25) elapsed = 0.25; // tab was hidden: don't spiral
+    acc += elapsed;
+    let steps = 0;
+    while (acc >= DT && steps < 5) {
+      if (game.phase === 'playing') {
+        if (demo) autopilotStep(game);
+        else applyKeys();
+        stepGame(game);
+        if (game.phase === 'over') {
+          try {
+            window.localStorage.setItem('starfall-best', String(game.best));
+          } catch (e) { /* ignore */ }
+          savedBest = game.best;
+          showOver();
+        }
+      }
+      acc -= DT;
+      steps++;
+    }
+    if (steps === 5) acc = 0;
+    render(ctx, game);
+  }
+
+  // Headless hook: everything a test or a video capture needs.
+  window.__starfall = {
+    game, createGame, resetGame, stepGame, jumpTo, autopilotStep,
+    mulberry32, W, H, DURATION, startRound,
+  };
+
+  if (jumpT !== null && Number.isFinite(jumpT)) {
+    // Jump to an exact moment and hold it still, for captures.
+    jumpTo(game, jumpT);
+    game.phase = 'paused';
+    showOverlay('', '', '');
+    overlay.classList.add('hidden');
+  } else if (demo) {
+    startRound();
+  } else {
+    showReady();
+  }
   requestAnimationFrame(frame);
 }
 
-/* ----- headless test hooks (also used by the video capture) -----
- * window.__starfall lets a headless browser drive the game: start a
- * round, jump it to a time, render one frame, and read the round's
- * numbers back. The video's play-test table comes from these hooks. */
-window.__starfall = {
-  state,
-  startRound, jumpTo,
-  renderAt(ms) { render(ms); },
-  snapshot() {
-    return {
-      phase: state.phase, time: +state.time.toFixed(2), timeLeft: +state.timeLeft.toFixed(2),
-      score: state.score, lives: state.lives, combo: state.combo, mult: state.mult,
-      caught: state.caught, missed: state.missed,
-      meteorsDodged: state.meteorsDodged, meteorsHit: state.meteorsHit,
-      rainbowCaught: state.rainbowCaught, items: state.items.length,
-    };
-  },
-};
-
-/* ----- boot -----
- * ?t=SECONDS renders one frozen frame of the round at that time (the
- * video build's frame capture). ?demo=1 or ?autoplay=1 starts a round
- * at once. Otherwise the title screen waits for a tap or Space. */
-if (params.get('t') !== null) {
-  jumpTo(parseFloat(params.get('t')) || 0);
-  state.lastTs = 0;
-  render(0);
-} else if (state.autoplay) {
-  startRound();
-  requestAnimationFrame(frame);
-} else {
-  requestAnimationFrame(frame);
+/* Node: let a headless play-test require this file. */
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    createGame, resetGame, stepGame, jumpTo, autopilotStep,
+    mulberry32, W, H, DURATION, DT,
+  };
 }
