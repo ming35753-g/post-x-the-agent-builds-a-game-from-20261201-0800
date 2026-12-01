@@ -1,16 +1,26 @@
 /* Starfall — catch the falling stars, dodge the meteors.
  *
- * One prompt built this game:
+ * Built from one prompt:
  *   "Build me a tiny browser game: catch the falling stars, dodge the
  *    meteors, 60 seconds on the clock, 3 lives, combos for streaks —
  *    and make it gorgeous."
  *
  * Vanilla JS, no dependencies, no network. Canvas 1080x1920 (9:16).
- * Controls: mouse / touch / arrow keys. Space to start, P to pause,
- * R to restart after game over.
- * Query params: ?demo=1 (autopilot plays itself), ?seed=N (fixed RNG),
- * ?t=SECONDS (jump the simulation to a time — used by the video build),
- * ?autoplay=1 (skip the start screen, start at once).
+ * Play it with the mouse, touch, or the arrow keys. Space starts a
+ * round, P pauses, R restarts after game over.
+ *
+ * Query params:
+ *   ?demo=1      autopilot plays the round itself
+ *   ?seed=N      fixed RNG seed (7 if omitted)
+ *   ?t=SECONDS   jump the simulation straight to that time — the video
+ *                build uses this to render exact frames
+ *   ?autoplay=1  skip the title screen, start at once
+ *
+ * The simulation is deterministic for a given seed: everything the
+ * round does draws from one seeded generator (mulberry32). Only the
+ * visuals use Math.random (screen shake) and performance.now()
+ * (twinkle, pulsing text) — neither feeds back into the round, so the
+ * score for a seed is the same every time you run it.
  */
 'use strict';
 
@@ -18,7 +28,7 @@ const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const W = 1080, H = 1920;
 
-/* ---------- deterministic RNG (mulberry32) ---------- */
+/* ----- the one seeded generator the whole round draws from ----- */
 const params = new URLSearchParams(location.search);
 let seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
 function mulberry32(a) {
@@ -32,7 +42,7 @@ function mulberry32(a) {
 let rand = mulberry32(seed);
 function reseed(s) { seed = (s >>> 0) || 7; rand = mulberry32(seed); }
 
-/* ---------- game state ---------- */
+/* ----- round state ----- */
 const GAME_LEN = 60;          // seconds per round
 const START_LIVES = 3;
 const state = {
@@ -67,7 +77,7 @@ const state = {
 };
 try { state.best = parseInt(localStorage.getItem('starfall-best') || '0', 10) || 0; } catch (e) { /* private mode */ }
 
-/* ---------- background starfield (fixed, seeded once) ---------- */
+/* ----- background starfield: fixed, seeded once, never re-rolled ----- */
 const bgStars = [];
 {
   const r = mulberry32(1337);
@@ -76,7 +86,7 @@ const bgStars = [];
   }
 }
 
-/* ---------- tiny synth: soft blips, guarded (no audio until a gesture) ---------- */
+/* ----- tiny synth: soft blips, guarded (no audio until a gesture) ----- */
 let audioCtx = null;
 function beep(freq, dur, type, vol) {
   try {
@@ -92,7 +102,17 @@ function beep(freq, dur, type, vol) {
 }
 function unlockAudio() { try { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); } catch (e) {} }
 
-/* ---------- spawning ---------- */
+/* ----- spawning -----
+ * One roll decides the kind: meteors get likelier as the round goes on
+ * (15% rising to 22%), and about 2% of the rest are rainbow bonus
+ * stars. Fall speed grows with time and with the round's speed ramp.
+ *
+ * Fairness, so the round never boxes the player in: a fresh meteor must
+ * spawn clear of recent ones, and at most 3 may be live at once. A
+ * meteor that cannot spawn safely comes down as a star instead.
+ * (The order of rand() calls here is part of the round's determinism:
+ *  the roll, then x, then the fall speed, size, spin and hue, in that
+ *  order — change it and a seed's score changes with it.) */
 function spawnItem() {
   const t = state.time;
   const meteorChance = Math.min(0.15 + t * 0.0013, 0.22); // more meteors late
@@ -101,9 +121,6 @@ function spawnItem() {
   if (roll < meteorChance) kind = 'meteor';
   else if (roll > 0.98) kind = 'rainbow';                 // rare bonus star
   const speedBase = (300 + t * 7) * state.speed;
-  // Fairness: never stack meteors on top of each other — a fresh meteor must
-  // spawn clear of recent ones, and at most 3 may be live at once, so the
-  // player is never boxed in with nowhere safe to stand.
   if (kind === 'meteor') {
     const liveMeteors = state.items.filter(i => i.kind === 'meteor');
     let x = 70 + rand() * (W - 140);
@@ -138,7 +155,10 @@ function spawnItem() {
   state.items.push(item);
 }
 
-/* ---------- particles & floating text ---------- */
+/* ----- particles & floating text -----
+ * Bursts also draw from the seeded generator (angle, speed, lifetime,
+ * size — four draws per spark, in that order), so a catch or a hit
+ * spends the same draws every time a seed is run. */
 function burst(x, y, color, n, power) {
   for (let i = 0; i < n; i++) {
     const a = rand() * Math.PI * 2, sp = (60 + rand() * power);
@@ -152,7 +172,13 @@ function addFloat(x, y, text, color, size) {
   state.floats.push({ x, y, text, life: 0, color, size: size || 44 });
 }
 
-/* ---------- scoring ---------- */
+/* ----- scoring -----
+ * A star is +10, a rainbow star +50, both times the combo multiplier
+ * (x1 up to x5: +1 step every 4 catches in a row). A rainbow also
+ * hands back a life when one is missing. A meteor costs a life and
+ * resets the combo, then grants 1.2s of grace so hits cannot chain —
+ * a meteor caught inside the grace window is counted dodged instead.
+ * A star that hits the floor breaks the combo. */
 function catchStar(item) {
   state.caught++;
   state.combo++;
@@ -187,7 +213,7 @@ function missStar(item) {
   addFloat(item.x, H - 420, 'miss', 'rgba(255,255,255,0.55)', 36);
 }
 
-/* ---------- round flow ---------- */
+/* ----- round flow ----- */
 function startRound() {
   state.phase = 'playing';
   state.endReason = 'time';
@@ -211,7 +237,13 @@ function endRound(reason) {
   }
 }
 
-/* ---------- update ---------- */
+/* ----- update -----
+ * One step of dt seconds. Effects decay first, then — only while a
+ * round is playing — the clock runs, the spawn rate rises (an item
+ * every 0.62s at the start, every 0.34s by the end), the autopilot
+ * steers in demo mode, the catcher eases toward its target, and every
+ * falling item moves and is resolved: caught in the basket, or gone
+ * past the floor. The round ends when the clock runs out. */
 function update(dt) {
   // decay effects always
   state.shake = Math.max(0, state.shake - dt * 60);
@@ -260,11 +292,11 @@ function update(dt) {
   if (state.timeLeft <= 0 && state.phase === 'playing') endRound('time');
 }
 
-/* ---------- autopilot: simple but good — it wins rounds ----------
- * Every frame it samples candidate positions across the screen and picks
- * the one that is safest from incoming meteors while nearest the lowest
- * star. Dodging is scored, not hard-coded, so two meteors at once still
- * leave it somewhere safe to stand. */
+/* ----- autopilot: simple but good — it wins rounds -----
+ * Every frame it samples candidate positions across the screen and
+ * picks the one that is safest from incoming meteors while nearest
+ * the lowest star. Dodging is scored, not hard-coded, so two meteors
+ * at once still leave it somewhere safe to stand. */
 function autopilot(dt) {
   // the star that lands soonest decides the reward
   let tgt = null, tgtY = -1;
@@ -293,7 +325,7 @@ function autopilot(dt) {
   void dt;
 }
 
-/* ---------- drawing ---------- */
+/* ----- drawing: the falling things ----- */
 function drawStar(x, y, r, rot, color, glow) {
   ctx.save();
   ctx.translate(x, y); ctx.rotate(rot);
@@ -331,6 +363,7 @@ function drawMeteor(x, y, r, rot) {
   ctx.restore();
 }
 
+/* ----- drawing: the moon catcher ----- */
 function drawCatcher() {
   const x = state.catcherX, y = state.catcherY;
   ctx.save();
@@ -352,6 +385,7 @@ function drawCatcher() {
   ctx.restore();
 }
 
+/* ----- drawing: score, combo, timer, lives ----- */
 function drawHUD() {
   ctx.save();
   ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
@@ -385,6 +419,8 @@ function drawHUD() {
   }
   ctx.restore();
 }
+
+/* ----- drawing: title, game-over, paused ----- */
 function drawTitle() {
   ctx.save();
   ctx.textAlign = 'center';
@@ -412,7 +448,6 @@ function drawTitle() {
   }
   ctx.restore();
 }
-
 function drawGameOver() {
   ctx.save();
   ctx.fillStyle = 'rgba(7,3,18,0.55)';
@@ -459,9 +494,15 @@ function drawPaused() {
   ctx.restore();
 }
 
+/* ----- drawing: one frame -----
+ * Night sky, nebula blobs, twinkling background stars, the falling
+ * items, the sparks, the floating score text, the catcher, the HUD,
+ * and the screen for whichever phase the round is in. The red flash
+ * after a meteor hit is kept faint once the round is over, so the
+ * game-over screen stays readable when a final hit ends the round. */
 function render(now) {
   ctx.save();
-  // NB: visual-only jitter uses Math.random, never the seeded rand() —
+  // Visual-only jitter uses Math.random, never the seeded rand() —
   // the simulation must stay deterministic for a given seed.
   if (state.shake > 0.3) ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
   // night sky
@@ -509,8 +550,7 @@ function render(now) {
   if (state.phase === 'title') drawTitle();
   if (state.phase === 'over') drawGameOver();
   if (state.phase === 'paused') drawPaused();
-  // red flash on meteor hit — kept faint once the round is over, so the
-  // game-over screen stays readable when a final hit ends the round
+  // red flash on meteor hit — capped once the round is over
   const flashCap = state.phase === 'over' ? 0.05 : 0.22;
   if (state.flash > 0.01) {
     ctx.fillStyle = 'rgba(255,40,30,' + Math.min(state.flash * 0.22, flashCap).toFixed(3) + ')';
@@ -519,7 +559,7 @@ function render(now) {
   ctx.restore();
 }
 
-/* ---------- input ---------- */
+/* ----- input: pointer, keys, tab hiding ----- */
 function pointerToX(clientX) {
   const rect = canvas.getBoundingClientRect();
   return (clientX - rect.left) / rect.width * W;
@@ -559,7 +599,10 @@ function keyboardSteer(dt) {
   state.catcherTarget = Math.max(90, Math.min(W - 90, state.catcherTarget));
 }
 
-/* ---------- deterministic jump: ?t=SECONDS (video build) ---------- */
+/* ----- deterministic jump: ?t=SECONDS (video build) -----
+ * Re-simulate from the start at exactly 60 steps a second. The video
+ * capture renders any second of a round this way, and the play-test
+ * numbers come from running a whole round this way. */
 function jumpTo(seconds) {
   startRound();
   const step = 1 / 60;
@@ -571,7 +614,9 @@ function jumpTo(seconds) {
   }
 }
 
-/* ---------- main loop ---------- */
+/* ----- main loop -----
+ * Real time drives it: dt is the gap since the last frame, clamped
+ * to 0.05s so a tab switch cannot jump the round forward. */
 function frame(ts) {
   const now = ts || 0;
   let dt = state.lastTs ? (now - state.lastTs) / 1000 : 0.016;
@@ -583,7 +628,10 @@ function frame(ts) {
   requestAnimationFrame(frame);
 }
 
-/* ---------- headless test hooks (also used by the video capture) ---------- */
+/* ----- headless test hooks (also used by the video capture) -----
+ * window.__starfall lets a headless browser drive the game: start a
+ * round, jump it to a time, render one frame, and read the round's
+ * numbers back. The video's play-test table comes from these hooks. */
 window.__starfall = {
   state,
   startRound, jumpTo,
@@ -599,7 +647,10 @@ window.__starfall = {
   },
 };
 
-/* ---------- boot ---------- */
+/* ----- boot -----
+ * ?t=SECONDS renders one frozen frame of the round at that time (the
+ * video build's frame capture). ?demo=1 or ?autoplay=1 starts a round
+ * at once. Otherwise the title screen waits for a tap or Space. */
 if (params.get('t') !== null) {
   jumpTo(parseFloat(params.get('t')) || 0);
   state.lastTs = 0;
